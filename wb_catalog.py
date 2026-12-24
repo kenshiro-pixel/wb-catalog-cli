@@ -8,6 +8,7 @@ import decimal
 import json
 import math
 import os
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import re
 import sqlite3
@@ -23,6 +24,10 @@ FIELDS = ("sku", "name", "brand", "seller", "price_rub", "price_date", "region",
 
 class CatalogError(Exception):
     pass
+
+
+class ProxyError(CatalogError):
+    """The configured proxy failed before a usable response arrived."""
 
 
 def utc_now():
@@ -152,7 +157,7 @@ def proxy_list(path):
         values.append(value)
     if not 1 <= len(values) <= 100:
         raise CatalogError("Proxy list needs 1–100 entries")
-    return values
+    return list(dict.fromkeys(values))
 
 
 def quote(value):
@@ -172,23 +177,46 @@ def request_category(token, category, d1, d2, start, end, proxy, timeout=45):
     try:
         res = subprocess.run(["curl", "--disable", "--config", "-", "--silent", "--show-error",
                               "--proto", "=https", "--max-time", str(timeout), "--max-filesize", str(MAX_FILE),
-                              "--write-out", "\n%{http_code}\n%header{retry-after}"],
+                              "--write-out", "\n%{http_code}\n%{http_connect}\n%header{retry-after}"],
                              input=config.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              timeout=timeout+5, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if proxy:
+            raise ProxyError("Proxy timeout") from None
+        raise CatalogError("Transport timeout") from None
+    except OSError:
         raise CatalogError("Transport error or curl unavailable") from None
+    # curl reports a rejected HTTPS tunnel separately from the API response.
+    if proxy and res.returncode in (5, 7, 28, 52, 55, 56, 97):
+        raise ProxyError("Proxy connection failed")
     if res.returncode:
         raise CatalogError("Transport error (credentials omitted)")
     try:
-        raw, code, retry = res.stdout.rsplit(b"\n", 2)
+        raw, code, tunnel, retry = res.stdout.rsplit(b"\n", 3)
         status = int(code)
+        connect_status = int(tunnel)
     except (ValueError, TypeError):
         raise CatalogError("Invalid transport response") from None
+    if proxy and (connect_status >= 400 or status == 407):
+        raise ProxyError("Proxy rejected connection")
     try:
         payload = json.loads(raw) if status == 200 else None
     except (ValueError, UnicodeError):
         raise CatalogError("Provider returned invalid JSON") from None
     return status, retry.decode("ascii", errors="ignore"), payload
+
+
+def retry_seconds(value, fallback):
+    value = value.strip()
+    if value.isdecimal() and len(value) <= 10:
+        return int(value)
+    try:
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is not None:
+            return max(0, until.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return fallback
 
 
 def guarded_request(db, delay, call):
@@ -201,15 +229,19 @@ def guarded_request(db, delay, call):
             raise CatalogError("Provider cooldown active; retry later")
         if remaining > 0:
             time.sleep(remaining)
-        status, retry, payload = call()
+        try:
+            status, retry, payload = call()
+        except ProxyError:
+            # Record the interval even when the route failed.
+            status, retry, payload = 0, "", None
         pause = delay
         if status == 429:
-            pause = max(delay, int(retry)) if retry.isdecimal() else max(delay, 600)
+            pause = max(delay, retry_seconds(retry, 600))
         elif status == 202:
-            pause = max(delay, int(retry)) if retry.isdecimal() else max(delay, 60)
+            pause = max(delay, retry_seconds(retry, 60))
         db.execute("insert into provider_guard values('mpstats',?) on conflict(provider) do update set next_at=excluded.next_at", (time.time()+pause,))
         db.commit()
-        return status, payload
+        return status, payload, pause
     except Exception:
         db.rollback()
         raise
@@ -227,14 +259,24 @@ def fetch(db, args, request=request_category):
     proxies = proxy_list(args.proxy_file)
     seen, errors = set(), []
     count, pages, stop = 0, 0, "completed"
+    route = 0
     for page in range(args.pages):
         try:
-            status, payload = guarded_request(db, args.delay, lambda: request(
-                token, args.category, d1, d2, page*args.page_size, (page+1)*args.page_size,
-                proxies[page % len(proxies)]))
+            start = page * args.page_size
+            for attempt in range(len(proxies)):
+                proxy = proxies[route]
+                route = (route + 1) % len(proxies)
+                status, payload, pause = guarded_request(db, args.delay, lambda: request(
+                    token, args.category, d1, d2, start, start + args.page_size, proxy))
+                if status not in (0, 429) or attempt + 1 == len(proxies):
+                    break
+                if status == 429:
+                    # Wait outside the SQLite transaction, then recheck the shared guard.
+                    time.sleep(pause)
             if status != 200:
-                stop = "provider_error"
-                errors.append({"page": page+1, "message": f"HTTP {status}; stopped without switching proxy"})
+                stop = "provider_error" if status else "error"
+                message = f"HTTP {status}" if status else "Proxy connection failed"
+                errors.append({"page": page+1, "message": message, "attempts": attempt+1})
                 break
             rows = extract_rows(payload)
             if not rows:
